@@ -51,15 +51,13 @@ These credentials carry your customer entitlement, so they can pull MSAL and pro
 
 ## Onboarding the repository in Artifactory or Nexus
 
-Add `https://artifacts.codegenomeproject.org/maven` as a new remote (proxy) repository in your Artifactory or Nexus, using your Code Genome Project credentials. Authenticate with HTTP Basic auth, using the token as the password. The username is not validated for token credentials, so any value works, though your Moderne-provided username keeps things clear.
+Add `https://artifacts.codegenomeproject.org/maven` as a new remote (proxy) repository in your Artifactory or Nexus. For a download token, configure the remote repository to send the HTTP header `Authorization: Bearer TOKEN`. Do not put the download token in a Basic auth password field.
 
 When ordering your virtual repositories, it's important that you put the Code Genome Project **below your internal repositories and above Maven Central**. If you put CGP _above_ your internal repositories, you will end up getting a 404 from CGP and added latency in resolving those artifacts. If you put CGP _below_ Maven Central, you'll end up only seeing stale releases rather than the latest one in CGP.
 
 :::info
 Use the repository URL exactly as shown. Do not append a storage prefix such as `/oss`. The gateway adds the correct prefix for you, and an extra one causes the request to be rejected.
 :::
-
-![Artifactory new remote repository form with the repository key set to code-genome-project, the URL set to the Code Genome Project Maven repository, and a username and access token filled in](./assets/artifactory-remote-repository.png)
 
 Once the remote repository is in place, your developers install and run the CLI and recipes through your internal repository exactly as before, with no per-developer changes. Gradle builds that apply OpenRewrite plugins also need the mirror wherever their plugins resolve from, typically `pluginManagement` in `settings.gradle(.kts)`, since those plugins are distributed through the Code Genome Project. See [Deploying the CLI from an internal artifact repository](../moderne-cli/getting-started/cli-internal-mirror.md) for the CLI-side setup.
 
@@ -86,7 +84,7 @@ Replace `YOUR_ARTIFACTORY_HOST` with your host and `YOUR_REPOSITORY_KEY` with th
 If that request fails, check the Code Genome Project directly to find out which side is at fault:
 
 ```bash
-curl -u USERNAME:TOKEN https://artifacts.codegenomeproject.org/maven/org/openrewrite/rewrite-core/maven-metadata.xml
+curl -H "Authorization: Bearer TOKEN" https://artifacts.codegenomeproject.org/maven/org/openrewrite/rewrite-core/maven-metadata.xml
 ```
 
 A `302` redirect to a signed CloudFront URL is success, since artifact bytes are served from the CDN rather than the gateway. Add `-L` to follow the redirect and see the metadata itself. If this request succeeds but the one through your repository manager fails, the credentials stored on the remote repository are the problem.
@@ -97,15 +95,21 @@ If you don't run an internal mirror, point the Moderne CLI or your build directl
 
 For the **Moderne CLI**, add it as a recipe artifact repository. See [pointing the CLI at the Code Genome Project for recipes](../moderne-cli/getting-started/cli-internal-tools.md#pointing-the-cli-at-the-code-genome-project-for-recipes).
 
-For a **Maven build**, put your credentials (the token is the password) in `settings.xml`:
+For a **Maven build**, configure the Authorization header in `settings.xml`. Set the `CODEGENOME_TOKEN` environment variable to your download token:
 
 ```xml
 <settings>
   <servers>
     <server>
       <id>codegenome</id>
-      <username>USERNAME</username>
-      <password>TOKEN</password>
+      <configuration>
+        <httpHeaders>
+          <property>
+            <name>Authorization</name>
+            <value>Bearer ${env.CODEGENOME_TOKEN}</value>
+          </property>
+        </httpHeaders>
+      </configuration>
     </server>
   </servers>
 </settings>
@@ -122,22 +126,27 @@ and declare the repository in `pom.xml`:
 </repositories>
 ```
 
-For a **Gradle build**, put your credentials (the token is the password) in `~/.gradle/gradle.properties`:
+For a **Gradle build**, put your download token in `~/.gradle/gradle.properties`:
 
 ```properties
-codegenomeUsername=USERNAME
-codegenomePassword=TOKEN
+codegenomeToken=TOKEN
 ```
 
 and add the repository to your `build.gradle.kts`:
 
 ```kotlin
+import org.gradle.api.credentials.HttpHeaderCredentials
+import org.gradle.authentication.http.HttpHeaderAuthentication
+
 repositories {
     maven {
         url = uri("https://artifacts.codegenomeproject.org/maven")
-        credentials {
-            username = providers.gradleProperty("codegenomeUsername").get()
-            password = providers.gradleProperty("codegenomePassword").get()
+        credentials(HttpHeaderCredentials::class) {
+            name = "Authorization"
+            value = "Bearer ${providers.gradleProperty("codegenomeToken").get()}"
+        }
+        authentication {
+            create<HttpHeaderAuthentication>("header")
         }
     }
 }
@@ -146,13 +155,19 @@ repositories {
 Gradle plugins are resolved separately, from `pluginManagement` in `settings.gradle.kts`, before any project is evaluated. The `org.openrewrite.rewrite` plugin and the `org.openrewrite.build.*` plugins are distributed through the Code Genome Project, so declare it there too when your build applies them:
 
 ```kotlin title="settings.gradle.kts"
+import org.gradle.api.credentials.HttpHeaderCredentials
+import org.gradle.authentication.http.HttpHeaderAuthentication
+
 pluginManagement {
     repositories {
         maven {
             url = uri("https://artifacts.codegenomeproject.org/maven")
-            credentials {
-                username = providers.gradleProperty("codegenomeUsername").get()
-                password = providers.gradleProperty("codegenomePassword").get()
+            credentials(HttpHeaderCredentials::class) {
+                name = "Authorization"
+                value = "Bearer ${providers.gradleProperty("codegenomeToken").get()}"
+            }
+            authentication {
+                create<HttpHeaderAuthentication>("header")
             }
         }
         gradlePluginPortal()
@@ -163,5 +178,5 @@ pluginManagement {
 ## Troubleshooting
 
 * **`404 Not Found` from a connection test**: expected. See [The connection test returns a 404](#the-connection-test-returns-a-404).
-* **`401 Unauthorized`**: your request had no credentials, or the token is invalid or revoked. Confirm your mirror is sending the token, and generate a new one if needed.
+* **`401 Unauthorized`**: confirm your request sends `Authorization: Bearer TOKEN`. Using a download token as a Basic auth password can return `401` even when the token is valid. If the Bearer request still fails, check whether the token is invalid or revoked.
 * **`403 Forbidden`**: your request is authenticated, but your identity is not entitled to that artifact. Open-source recipes and the CLI are available to any authenticated user. MSAL and proprietary recipes require a customer entitlement. Confirm your mirror is configured with your Moderne-provided credentials rather than a personal account.
